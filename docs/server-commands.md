@@ -20,7 +20,7 @@ quit). `help-outis backups` shows just one section (any word from a title works)
 | Run one command without staying logged in **(PC)** | `ssh rack "cd ~/rack && docker compose ps"` |
 | Log out | `exit` (or Ctrl+D) |
 | Stop whatever's running on screen | Ctrl+C |
-| Rack in a browser | `https://outis.tail2b624f.ts.net` (Tailscale on) |
+| Rack in a browser | `https://outis.tail2b624f.ts.net:8447` (Tailscale on; without the port it's Vaultwarden) |
 
 `ssh rack` works because of the shortcut in `C:\Users\jerem\.ssh\config`. The long form is
 `ssh outis@outis.tail2b624f.ts.net` (not `ssh outis@outis`: your PC is also called Outis).
@@ -199,7 +199,7 @@ Do a `docker system prune -f` every month or two; updates leave old builds behin
 | Is the server on the tailnet? Who else is? | `tailscale status` |
 | Its Tailscale address | `tailscale ip -4` |
 | Is Rack being served at the HTTPS address? | `tailscale serve status` |
-| Serve Rack again (if `serve status` shows nothing) | `sudo tailscale serve --bg 8000` |
+| Serve Rack again (if `serve status` shows nothing) | `sudo tailscale serve --bg --https=8447 8000` (never without `--https=8447`: that takes Vaultwarden's address; never `serve reset`: that clears every app) |
 | Reconnect after a logout | `sudo tailscale up --ssh` |
 
 In the admin console (login.tailscale.com/admin): keep **key expiry disabled** for this server.

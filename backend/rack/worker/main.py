@@ -374,15 +374,25 @@ class EmbedAndScore:
                     self.fetch,
                     images_per_listing=self.settings.rack_embed_images_per_listing,
                 )
+            except Exception:
+                log.exception("embedding failed")
+            # Each step on its own: in November a failing dedupe stopped scoring for 11 days.
+            try:
                 await embed_sold(sessions, self.embedder, self.fetch)
+            except Exception:
+                log.exception("sold photos failed")
+            try:
                 await assign_clusters(sessions)
+            except Exception:
+                log.exception("dedupe failed")
+            try:
                 due = set(self.prioritise)
                 await rescore(sessions, self.embedder, unthrottled=due)
                 self.prioritise -= due
                 if self.llm is not None:
                     await llm_rerank(sessions, self.settings, self.llm)
             except Exception:
-                log.exception("embed/score run failed")
+                log.exception("scoring failed")
             return n
 
 
@@ -508,6 +518,9 @@ async def main() -> None:
             id=job_id,
             max_instances=1,
             coalesce=True,
+            # run late rather than never: by default a job over 1 s late is skipped until its
+            # next turn, so a busy worker stopped searching altogether
+            misfire_grace_time=None,
             next_run_time=first,
         )
     scheduler.start()

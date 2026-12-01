@@ -11,12 +11,19 @@ state() {  # "running" / "healthy" / "missing" for one compose service
     awk -v s="$1" '$1 == s { print ($3 != "" ? $3 : $2); f = 1 } END { if (!f) print "missing" }'
 }
 api=$(state api); worker=$(state worker); db=$(state db)
-if [[ $api == healthy && $worker == running && $db == healthy ]]; then
-  echo "${b}Rack${n}  ${g}● running${n}  ${d}api $api · worker $worker · db $db${n}"
-else
-  echo "${b}Rack${n}  ${r}● needs a look${n}  api $api · worker $worker · db $db  ${d}(cd ~/rack && docker compose ps)${n}"
-fi
-[[ $db == healthy ]] || exit 0
+alerts=()  # work that has quietly stopped, even though the containers are up
+headline() {
+  if [[ $api != healthy || $worker != running || $db != healthy ]]; then
+    echo "${b}Rack${n}  ${r}● needs a look${n}  api $api · worker $worker · db $db  ${d}(cd ~/rack && docker compose ps)${n}"
+  elif ((${#alerts[@]})); then
+    echo "${b}Rack${n}  ${r}● needs a look${n}  ${d}containers are up, but:${n}"
+    printf "           ${r}%s${n}
+" "${alerts[@]}"
+  else
+    echo "${b}Rack${n}  ${g}● running${n}  ${d}api $api · worker $worker · db $db${n}"
+  fi
+}
+[[ $db == healthy ]] || { headline; exit 0; }
 
 # One query: key|value lines, all times in the server's timezone.
 rows=$(docker compose exec -T db psql -U "${POSTGRES_USER:-rack}" -d "${POSTGRES_DB:-rack}" -At -F'|' 2>/dev/null <<'SQL'
@@ -27,7 +34,7 @@ SELECT 'listings', count(*)::text, (count(*) FILTER (WHERE active))::text,
        (count(*) FILTER (WHERE first_seen_at > now() - interval '1 hour'))::text
   FROM listings
 UNION ALL
-SELECT 'refresh', to_char((value->>'at')::timestamptz, 'HH24:MI'),
+SELECT 'refresh', to_char((value->>'at')::timestamptz, CASE WHEN (value->>'at')::timestamptz < current_date THEN 'DD Mon HH24:MI' ELSE 'HH24:MI' END),
        to_char((value->>'at')::timestamptz + interval '30 minutes', 'HH24:MI'),
        coalesce(value->'results'->>'ebay', '-') || ' eBay · ' || coalesce(value->'results'->>'vinted', '-')
          || ' Vinted · ' || coalesce(value->'results'->>'grailed', '-') || ' Grailed',
@@ -40,10 +47,21 @@ SELECT 'source', source,
        coalesce(to_char(last_success_at, 'HH24:MI'), 'never'), left(coalesce(last_error, ''), 70)
   FROM source_health
 UNION ALL
-SELECT 'feed', coalesce(to_char((s.value->>'at')::timestamptz, 'HH24:MI'), '-'),
+SELECT 'feed', coalesce(to_char((s.value->>'at')::timestamptz, CASE WHEN (s.value->>'at')::timestamptz < current_date THEN 'DD Mon HH24:MI' ELSE 'HH24:MI' END), '-'),
        (SELECT count(*) FROM saved, owner WHERE saved.user_id = owner.id)::text,
        (SELECT count(*) FROM feedback, owner WHERE feedback.user_id = owner.id AND value > 0)::text, ''
   FROM owner LEFT JOIN user_state s ON s.user_id = owner.id AND s.key = 'scoring'
+UNION ALL
+-- searches run every 30 minutes and scoring within minutes of new listings
+SELECT 'alert', 'no search has finished since ' || to_char((value->>'at')::timestamptz, 'Dy DD Mon HH24:MI'), '', '', ''
+  FROM app_state WHERE key = 'refresh' AND (value->>'at')::timestamptz < now() - interval '2 hours'
+UNION ALL
+SELECT 'alert', 'your feed was last scored ' || coalesce(to_char((s.value->>'at')::timestamptz, 'Dy DD Mon HH24:MI'), 'never')
+         || ' and has changed since', '', '', ''
+  FROM owner LEFT JOIN user_state s ON s.user_id = owner.id AND s.key = 'scoring'
+  JOIN app_state c ON c.key = 'scoring'
+ WHERE coalesce((s.value->>'at')::timestamptz, 'epoch') < now() - interval '2 hours'
+   AND (c.value->>'changed_at')::timestamptz > coalesce((s.value->>'at')::timestamptz, 'epoch')
 UNION ALL
 SELECT 'import', coalesce(jsonb_array_length(value->'queue'), 0)::text,
        coalesce(value->>'added', '0'), coalesce(value->>'missing', '0'), coalesce(value->>'error', '')
@@ -51,6 +69,9 @@ SELECT 'import', coalesce(jsonb_array_length(value->'queue'), 0)::text,
 SQL
 )
 sources=''; problems=''
+while IFS='|' read -r kind a _; do [[ $kind == alert ]] && alerts+=("$a"); done <<< "$rows"
+[[ -n $rows ]] || alerts+=("couldn't read Rack's database")
+headline
 while IFS='|' read -r kind a c e f; do
   [[ $kind == SET ]] && continue
   case $kind in

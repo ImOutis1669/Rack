@@ -5,10 +5,11 @@ import logging
 from collections.abc import Awaitable, Callable, Collection
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from PIL import Image
-from sqlalchemy import and_, exists, or_, select, update
+from sqlalchemy import BigInteger, and_, exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -225,55 +226,177 @@ async def _flush(embedder: Embedder, todo: list[tuple[ListingImageRow, Image.Ima
     return n
 
 
+# Read big tables this many rows at a time: decoding tens of thousands of embeddings in one go
+# froze the worker for seconds, and late jobs (searches) were skipped.
+PAGE = 2000
+# What the last clustering saw (signature, clustered listings): unchanged data isn't re-clustered.
+_clustered: tuple[str, int] | None = None
+
+
+async def _cluster_signature(s: AsyncSession) -> str:
+    """Changes whenever anything clustering reads or writes changes (cheap: no embeddings)."""
+    row = (
+        await s.execute(
+            select(
+                func.count(),
+                func.sum(
+                    func.hashtext(
+                        func.concat_ws(
+                            "|",
+                            ListingRow.id,
+                            ListingImageRow.phash,
+                            ListingRow.price_gbp,
+                            ListingRow.brand,
+                            ListingRow.title,
+                            ListingRow.cluster_id,
+                        )
+                    ).cast(BigInteger)
+                ),
+            )
+            .join(ListingImageRow, ListingImageRow.listing_id == ListingRow.id)
+            .where(*_CLUSTERABLE)
+        )
+    ).one()
+    left = (
+        await s.execute(
+            select(func.count()).where(
+                ListingRow.cluster_id.is_not(None), ListingRow.active.is_(False)
+            )
+        )
+    ).scalar_one()
+    return f"{row[0]}:{row[1]}:{left}"
+
+
+_CLUSTERABLE = (
+    ListingRow.active.is_(True),
+    ListingImageRow.position == 0,
+    ListingImageRow.phash.is_not(None),
+    ListingImageRow.embedding.is_not(None),
+)
+
+
 async def assign_clusters(sessions: async_sessionmaker[AsyncSession]) -> int:
     """Group listings whose first photos show the same item. Returns count of clustered listings."""
+    global _clustered
     async with sessions() as s:
-        rows = (
+        if _clustered is not None and _clustered[0] == await _cluster_signature(s):
+            return _clustered[1]
+        rows: list[Any] = []
+        last = 0
+        while True:
+            page = (
+                await s.execute(
+                    select(
+                        ListingRow.id,
+                        ListingRow.price_gbp,
+                        ListingRow.brand,
+                        ListingRow.title,
+                        ListingRow.cluster_id,
+                        ListingImageRow.phash,
+                        ListingImageRow.embedding,
+                    )
+                    .join(ListingImageRow, ListingImageRow.listing_id == ListingRow.id)
+                    .where(*_CLUSTERABLE, ListingRow.id > last)
+                    .order_by(ListingRow.id)
+                    .limit(PAGE)
+                )
+            ).all()
+            rows += page
+            if len(page) < PAGE:
+                break
+            last = page[-1].id
+
+        def group() -> dict[int, int]:
+            return clusters(
+                [r.id for r in rows],
+                [str(r.phash) for r in rows],
+                as_matrix([np.asarray(r.embedding, dtype=np.float32) for r in rows]),
+                [float(r.price_gbp) if r.price_gbp is not None else None for r in rows],
+                [r.brand for r in rows],
+                [r.title for r in rows],
+            )
+
+        mapping = await asyncio.to_thread(group)
+        current = {r.id: r.cluster_id for r in rows}
+        changes = {lid: mapping.get(lid) for lid in current if current[lid] != mapping.get(lid)}
+        changed = len(changes)
+        # Listings that lost their photo/hash data or sold drop out of any cluster. Compared here,
+        # not with NOT IN: Postgres takes at most 32,767 values in one statement.
+        grouped = await s.execute(select(ListingRow.id).where(ListingRow.cluster_id.is_not(None)))
+        changes |= {lid: None for lid in grouped.scalars() if lid not in current}
+        # In id order, a few at a time: a search saving the same rows meanwhile waits a moment
+        # instead of deadlocking.
+        ordered = sorted(changes)
+        for i in range(0, len(ordered), 500):
+            await s.execute(
+                update(ListingRow),
+                [{"id": lid, "cluster_id": changes[lid]} for lid in ordered[i : i + 500]],
+            )
+            await s.commit()
+        _clustered = (await _cluster_signature(s), len(mapping))
+        if changed:
+            log.info("dedupe: %d listings changed cluster (%d clustered)", changed, len(mapping))
+        return len(mapping)
+
+
+async def _listing_features(s: AsyncSession) -> list[ListingFeatures]:
+    """Every active listing as the ranker reads it, a page at a time."""
+    firsts = {k: float(v) for k, v in (await first_prices(s)).items()}
+    feats: list[ListingFeatures] = []
+    last = 0
+    while True:
+        page = (
             await s.execute(
                 select(
                     ListingRow.id,
-                    ListingRow.price_gbp,
-                    ListingRow.brand,
                     ListingRow.title,
-                    ListingRow.cluster_id,
-                    ListingImageRow.phash,
-                    ListingImageRow.embedding,
+                    ListingRow.description,
+                    ListingRow.brand,
+                    ListingRow.seller_name,
+                    ListingRow.price_gbp,
+                    ListingRow.size,
+                    ListingRow.text_embedding,
                 )
-                .join(ListingImageRow, ListingImageRow.listing_id == ListingRow.id)
-                .where(
-                    ListingRow.active.is_(True),
-                    ListingImageRow.position == 0,
-                    ListingImageRow.phash.is_not(None),
-                    ListingImageRow.embedding.is_not(None),
-                )
+                .where(ListingRow.active.is_(True), ListingRow.id > last)
+                .order_by(ListingRow.id)
+                .limit(PAGE)
             )
         ).all()
-        current = {r.id: r.cluster_id for r in rows}
-        mapping = clusters(
-            [r.id for r in rows],
-            [str(r.phash) for r in rows],
-            as_matrix([list(r.embedding) for r in rows]),
-            [float(r.price_gbp) if r.price_gbp is not None else None for r in rows],
-            [r.brand for r in rows],
-            [r.title for r in rows],
-        )
-        changed = [lid for lid in current if current[lid] != mapping.get(lid)]
-        for lid in changed:
+        if not page:
+            return feats
+        photos: dict[int, list[Any]] = {}
+        for lid, emb in (
             await s.execute(
-                update(ListingRow).where(ListingRow.id == lid).values(cluster_id=mapping.get(lid))
+                select(ListingImageRow.listing_id, ListingImageRow.embedding)
+                .where(
+                    ListingImageRow.listing_id > last,
+                    ListingImageRow.listing_id <= page[-1].id,
+                    ListingImageRow.embedding.is_not(None),
+                )
+                .order_by(ListingImageRow.listing_id, ListingImageRow.position)
             )
-        # listings that lost their photo/hash data drop out of any cluster
-        await s.execute(
-            update(ListingRow)
-            .where(ListingRow.cluster_id.is_not(None), ListingRow.id.not_in(list(current) or [0]))
-            .values(cluster_id=None)
-        )
-        await s.commit()
-        if changed:
-            log.info(
-                "dedupe: %d listings changed cluster (%d clustered)", len(changed), len(mapping)
+        ).all():
+            photos.setdefault(lid, []).append(np.asarray(emb, dtype=np.float32))
+        feats += [
+            ListingFeatures(
+                id=r.id,
+                title=r.title,
+                description=r.description,
+                brand=r.brand,
+                seller=r.seller_name,
+                price_gbp=float(r.price_gbp) if r.price_gbp is not None else None,
+                size=r.size,
+                image_embs=as_matrix(photos.get(r.id, [])),
+                first_price_gbp=firsts.get(r.id),
+                text_emb=(
+                    normalize(np.asarray(r.text_embedding, dtype=np.float32))
+                    if r.text_embedding is not None
+                    else None
+                ),
             )
-        return len(mapping)
+            for r in page
+        ]
+        last = page[-1].id
 
 
 async def rescore(
@@ -327,31 +450,7 @@ async def rescore(
         if not todo:
             return None
 
-        rows = (
-            (await s.execute(select(ListingRow).where(ListingRow.active.is_(True)))).scalars().all()
-        )
-        firsts = {k: float(v) for k, v in (await first_prices(s)).items()}
-        feats = [
-            ListingFeatures(
-                id=r.id,
-                title=r.title,
-                description=r.description,
-                brand=r.brand,
-                seller=r.seller_name,
-                price_gbp=float(r.price_gbp) if r.price_gbp is not None else None,
-                size=r.size,
-                image_embs=as_matrix(
-                    [list(i.embedding) for i in r.images if i.embedding is not None]
-                ),
-                first_price_gbp=firsts.get(r.id),
-                text_emb=(
-                    normalize(np.asarray(r.text_embedding, dtype=np.float32))
-                    if r.text_embedding is not None
-                    else None
-                ),
-            )
-            for r in rows
-        ]
+        feats = await _listing_features(s)
         total = 0
         for uid, version in todo:
             total += await _score_user(s, uid, version, feats, embedder, started)
@@ -450,31 +549,35 @@ async def _score_user(
         ).all()
         if at and at > fresh_after
     }
-    values = [
-        {
-            "user_id": uid,
-            "listing_id": res.listing_id,
-            "score": round(
-                adjusted_score(
-                    res.score,
-                    verdicts.get(res.listing_id, (None, None))[0],
-                    settings.llm_weight,
+
+    def build() -> list[dict[str, Any]]:
+        return [
+            {
+                "user_id": uid,
+                "listing_id": res.listing_id,
+                "score": round(
+                    adjusted_score(
+                        res.score,
+                        verdicts.get(res.listing_id, (None, None))[0],
+                        settings.llm_weight,
+                    ),
+                    5,
                 ),
-                5,
-            ),
-            "components": {**res.components, "base": res.score},
-            "why": _why(
-                explain(res.components, res.details, profile.weights),
-                verdicts.get(res.listing_id, (None, None))[1],
-            ),
-            "category": res.category.value,
-            "measurements": res.measurements,
-            "filtered_reason": res.filtered_reason,
-            "profile_version": version,
-            "computed_at": now,
-        }
-        for res in results
-    ]
+                "components": {**res.components, "base": res.score},
+                "why": _why(
+                    explain(res.components, res.details, profile.weights),
+                    verdicts.get(res.listing_id, (None, None))[1],
+                ),
+                "category": res.category.value,
+                "measurements": res.measurements,
+                "filtered_reason": res.filtered_reason,
+                "profile_version": version,
+                "computed_at": now,
+            }
+            for res in results
+        ]
+
+    values = await asyncio.to_thread(build)
     keys = ("user_id", "listing_id")
     for i in range(0, len(values), 500):
         ins = insert(ListingScoreRow).values(values[i : i + 500])

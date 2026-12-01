@@ -251,6 +251,11 @@ of minutes you should see `rescored … listings for user 1`.
 
 ## 9. Switch the address over to the server
 
+> **Since 1 December 2026** the plain address (port 443) belongs to Vaultwarden and Rack is at
+> **`https://outis.tail2b624f.ts.net:8447`**. If Rack's address is lost, the command is
+> `sudo tailscale serve --bg --https=8447 8000`; the plain `serve --bg 8000` below would take
+> Vaultwarden's address. `RACK_PUBLIC_URL` in `.env` includes the port.
+
 Rack's address today is `https://outis.tail2b624f.ts.net`: the Tailscale name of the gaming PC.
 Giving that name to the server instead means the iPhone app, your bookmarks and your login carry
 on working with nothing to change.

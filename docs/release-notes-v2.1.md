@@ -112,6 +112,12 @@ add a Cloudflare rate limit on `/api/auth/*` (audit RACK-25).
   item you've liked on Vinted becomes a like in Rack (your export: 382 likes, 17 already in Rack).
   Only the likes page is read, and the web app sends only that page. Missing items are fetched
   from Vinted at its normal pace (about an hour for 365); sold ones still count.
+- **Scoring and searches at scale (1 December):** with more than 32,767 listings, grouping
+  duplicates failed every minute (too many values in one database command), so nothing was scored
+  from 20 November, and the busy worker skipped scheduled searches. Grouping and scoring now read
+  in pages off the main thread, unchanged listings aren't regrouped, one failing step no longer
+  stops the others, and late jobs run instead of being skipped. `rack-status` turns red when
+  searching or scoring goes stale.
 - Rebuilding the server runs migration 0022 and re-scores everyone's feed.
 
 ## Numbers

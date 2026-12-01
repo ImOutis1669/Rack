@@ -242,6 +242,12 @@ via the Hunts `prefill` state), `/friends` (owner: invites, people, revoke), `/j
   inactive) and likes it; 404s are counted, a 403/429 pauses that import 30 min. Price is the
   item page price + Vinted's buyer protection (£0.70 + 5%, estimated). `embed_listings` also
   embeds inactive listings someone liked, so sold likes still shape taste.
+- Scale (outage 2026-11-20 to 12-01; `tests/test_scale.py`): never bind one parameter per listing
+  (Postgres allows 32,767) and never decode a whole table at once on the worker's event loop:
+  `worker/taste.py` reads `PAGE` rows at a time and does numpy/clustering in `asyncio.to_thread`.
+  `assign_clusters` skips unchanged data (`_cluster_signature`); `EmbedAndScore.run` isolates each
+  step; jobs use `misfire_grace_time=None`. On 60k listings (gaming PC): cluster 21 s, two users
+  92 s, longest loop freeze 0.3 s.
 - Gallery (`api/gallery.py`): opening a listing fetches its item page on demand (Vinted only;
   ≤ once/day/listing) for all photos + description; `ingest.set_images` keeps the fuller photo set
   and `description` is coalesced, so search refreshes don't wipe them. eBay search already has all

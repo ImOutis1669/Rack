@@ -30,8 +30,12 @@ async def first_prices(
     session: AsyncSession, listing_ids: list[int] | None = None
 ) -> dict[int, Decimal]:
     """Price when first seen, per listing (all listings if `listing_ids` is None)."""
-    stmt = select(PriceObservationRow.listing_id, PriceObservationRow.price_gbp).order_by(
-        PriceObservationRow.listing_id, PriceObservationRow.observed_at, PriceObservationRow.id
+    stmt = (
+        select(PriceObservationRow.listing_id, PriceObservationRow.price_gbp)
+        .distinct(PriceObservationRow.listing_id)  # DISTINCT ON: the earliest one
+        .order_by(
+            PriceObservationRow.listing_id, PriceObservationRow.observed_at, PriceObservationRow.id
+        )
     )
     if listing_ids is not None:
         if not listing_ids:
