@@ -4,7 +4,7 @@ x-app: &app
   build: .
   image: rack:latest
   env_file: .env
-  environment:
+  environment: &app-env
     DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-rack}:${POSTGRES_PASSWORD:-rack}@db:5432/${POSTGRES_DB:-rack}
     RACK_DATA_DIR: /data          # uploads live in /data/uploads
     HF_HOME: /data/hf             # CLIP weights (~600 MB) download here once
@@ -53,6 +53,16 @@ services:
       - path: .env.worker
         required: false
     command: ["python", "-m", "rack.worker.main"]
+    # Cap the worker at 4 of the server's 8 CPU threads. Uncapped, PyTorch (CLIP) and OpenBLAS
+    # (scoring) each use every thread, and each 30-min refresh held the i7-4790S at 80-92 C for
+    # 15-20 min. Work takes a little longer; the API and other apps keep CPU to spare.
+    # torch.get_num_threads() follows OMP_NUM_THREADS, so embeddings/clip.py picks up 4.
+    cpus: 4
+    environment:
+      <<: *app-env  # a service's own environment replaces the shared one: merge it back
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
     depends_on:
       api:
         condition: service_healthy  # api runs migrations first
